@@ -153,8 +153,9 @@ async function recentContexts(env) {
 // type word wherever it sits and treat both forms as the same item.
 const TYPES = ["playlist", "album", "artist", "show", "episode", "track"];
 function parseUri(uri) {
-  const parts = String(uri).split(":");
-  if (uri.endsWith(":collection") || parts.includes("collection")) return { type: "collection", id: "tracks" };
+  const base = String(uri).split(/[?#&]/)[0];   // drop session tags like ?sessionId=…&mode=enhanced
+  const parts = base.split(":");
+  if (base.endsWith(":collection") || parts.includes("collection")) return { type: "collection", id: "tracks" };
   const i = parts.findIndex((p) => TYPES.includes(p));
   if (i !== -1 && parts[i + 1]) return { type: parts[i], id: parts[i + 1] };
   return { type: parts[1], id: parts[parts.length - 1] };
@@ -192,7 +193,7 @@ async function resolve(ctx, token, env, origin) {
     return { name: track.album.name, image: albumImage(track), source: "spotify" };
   }
 
-  const cacheKey = `meta:${uri}`;
+  const cacheKey = `meta:${sameKey(uri)}`;
   if (memMeta.has(cacheKey)) return memMeta.get(cacheKey);
   const cached = await env.WIDGET.get(cacheKey, "json");
   if (cached) { memMeta.set(cacheKey, cached); return cached; }

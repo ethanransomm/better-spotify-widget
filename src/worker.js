@@ -134,7 +134,7 @@ async function recentContexts(env) {
     if (j && j.item && j.item.album) {
       const uri = (j.context && j.context.uri) || j.item.album.uri;
       current = { uri, track: j.item, playing: !!j.is_playing };
-      seen.add(uri);
+      seen.add(sameKey(uri));
       contexts.push({ uri, track: j.item });
     }
   }
@@ -142,17 +142,26 @@ async function recentContexts(env) {
     const track = item.track;
     if (!track) continue;
     const uri = (item.context && item.context.uri) || track.album.uri;
-    if (seen.has(uri)) continue;
-    seen.add(uri);
+    if (seen.has(sameKey(uri))) continue;
+    seen.add(sameKey(uri));
     contexts.push({ uri, track });
   }
   return { status: "ok", token, last: items[0] && items[0].track, contexts, current };
 }
 
+// Spotify writes some links in an older form (spotify:user:NAME:playlist:ID), so find the
+// type word wherever it sits and treat both forms as the same item.
+const TYPES = ["playlist", "album", "artist", "show", "episode", "track"];
 function parseUri(uri) {
-  const parts = uri.split(":");
-  if (uri.endsWith(":collection") || parts[1] === "collection") return { type: "collection", id: "tracks" };
+  const parts = String(uri).split(":");
+  if (uri.endsWith(":collection") || parts.includes("collection")) return { type: "collection", id: "tracks" };
+  const i = parts.findIndex((p) => TYPES.includes(p));
+  if (i !== -1 && parts[i + 1]) return { type: parts[i], id: parts[i + 1] };
   return { type: parts[1], id: parts[parts.length - 1] };
+}
+function sameKey(uri) {
+  const { type, id } = parseUri(uri);
+  return `${type}:${id}`;
 }
 
 function openLink(uri) {
@@ -176,7 +185,7 @@ async function resolve(ctx, token, env, origin) {
   const { uri, track } = ctx;
   const { type, id } = parseUri(uri);
 
-  const override = await env.WIDGET.get(`ov:${uri}`, "json");
+  const override = (await env.WIDGET.get(`ov:${sameKey(uri)}`, "json")) || (await env.WIDGET.get(`ov:${uri}`, "json"));
   if (override) return { name: override.name || "", image: override.image ? origin + override.image : albumImage(track), source: "custom" };
 
   if (type === "album" && track.album && track.album.uri === uri) {
@@ -302,8 +311,9 @@ async function saveCover(request, url, env) {
   const uri = String(form.get("uri") || "");
   if (!uri.startsWith("spotify:")) return coversPage(url, env, "That item wasn't recognised.");
 
-  const id = await sha(uri);
+  const id = await sha(sameKey(uri));
   if (form.get("do") === "remove") {
+    await env.WIDGET.delete(`ov:${sameKey(uri)}`);
     await env.WIDGET.delete(`ov:${uri}`);
     await env.WIDGET.delete(`img:${id}`);
     return coversPage(url, env, "Removed.");
@@ -315,11 +325,11 @@ async function saveCover(request, url, env) {
     await env.WIDGET.put(`img:${id}`, await file.arrayBuffer(), { metadata: { type: file.type || "image/jpeg" } });
     image = `/img/${id}?v=${Date.now()}`;
   } else {
-    const prev = await env.WIDGET.get(`ov:${uri}`, "json");
+    const prev = (await env.WIDGET.get(`ov:${sameKey(uri)}`, "json")) || (await env.WIDGET.get(`ov:${uri}`, "json"));
     image = prev && prev.image;
   }
-  await env.WIDGET.put(`ov:${uri}`, JSON.stringify({ name: String(form.get("name") || ""), image }));
-  memMeta.delete(`meta:${uri}`);
+  await env.WIDGET.put(`ov:${sameKey(uri)}`, JSON.stringify({ name: String(form.get("name") || ""), image }));
+  memMeta.delete(`meta:${sameKey(uri)}`);
   return coversPage(url, env, "Saved. The widget picks it up on the next song change.");
 }
 

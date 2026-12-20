@@ -7,7 +7,9 @@
 //   /               short status page
 //   /login?k=KEY    one-time Spotify login
 //   /callback       Spotify sends you back here after login
-//   /feed?k=KEY     what the widget reads (plain text, fields split by ";")
+//   /feed?k=KEY&t=TRACK   what the widget reads (plain text, fields split by ";")
+//                   t = the song playing now, e.g. $mi(title)$ in KWGT. Put it last in the link.
+//                   When it changes, the feed updates straight away; otherwise every few minutes.
 //   /covers?k=KEY   set your own name/cover for any playlist (e.g. On Repeat)
 //   /img/<id>       serves covers you uploaded
 //   /air?k=KEY&lat=..&lon=..   air quality in words for the clock widget ("air good")
@@ -42,7 +44,7 @@ export default {
         return new Response("Wrong or missing key", { status: 403 });
       }
       if (path === "/login") return login(url, env);
-      if (path === "/feed") return feed(env, url.origin);
+      if (path === "/feed") return feed(env, url);
       if (path === "/air") return air(url);
       if (path === "/covers") return request.method === "POST" ? saveCover(request, url, env) : coversPage(url, env);
       return new Response("Not found", { status: 404 });
@@ -121,10 +123,23 @@ async function api(path, token) {
 // ---------------------------------------------------------------- recents
 
 async function recentContexts(env) {
+  // After a 429, leave Spotify alone until its Retry-After time has passed.
+  // Asking again while blocked only uses up more quota.
+  const until = Number(await env.WIDGET.get("cooldown_until")) || 0;
+  if (Date.now() < until) return { status: "error", reason: "Spotify limit hit, paused until " + new Date(until).toISOString() };
+
   const token = await accessToken(env);
   if (!token) return { status: "login" };
   const res = await api("/me/player/recently-played?limit=50", token);
-  if (!res.ok) return { status: "error", reason: "recently-played " + res.status + " " + (await res.text()).slice(0, 200) };
+  if (!res.ok) {
+    let reason = "recently-played " + res.status + " " + (await res.text()).slice(0, 200);
+    if (res.status === 429) {
+      const wait = Number(res.headers.get("Retry-After")) || 60;
+      await env.WIDGET.put("cooldown_until", String(Date.now() + wait * 1000));
+      reason += " (retry after " + wait + "s)";
+    }
+    return { status: "error", reason };
+  }
   const items = (await res.json()).items || [];
 
   const seen = new Set();
@@ -230,9 +245,32 @@ async function resolve(ctx, token, env, origin) {
 
 const clean = (s) => String(s || "").replace(/[;\r\n]+/g, ",").trim();
 
-async function feed(env, origin) {
+// When to ask Spotify again:
+//   - the song in the link (t=) changed: straight away, but not more than once per SONG_GAP_MS,
+//     so skipping through tracks quickly doesn't burn through the quota
+//   - same song as last time: only after MIN_GAP_MS
+// Refreshes in between get the copy made last time. The copy is kept in KV too, so this holds
+// even when Cloudflare runs the Worker on a fresh instance. Each Spotify fetch writes to KV
+// once, and KV's free plan allows 1,000 writes a day.
+const SONG_GAP_MS = 15 * 1000;
+const MIN_GAP_MS = 5 * 60 * 1000;
+let feedCache = { body: "", at: 0, track: "" };
+
+async function feed(env, url) {
+  const origin = url.origin;
+  const track = (url.searchParams.get("t") || "").trim();
+  if (!feedCache.body) feedCache = (await env.WIDGET.get("last_feed", "json")) || feedCache;
+  const changed = track !== "" && track !== feedCache.track;
+  const gap = changed ? SONG_GAP_MS : MIN_GAP_MS;
+  if (feedCache.body && Date.now() - feedCache.at < gap) return text(feedCache.body);
+
   const r = await recentContexts(env);
-  if (r.status !== "ok") return text(r.status + ";" + clean(r.reason) + ";".repeat(FIELDS - 2));
+  if (r.status !== "ok") {
+    console.warn(r.reason);
+    // If Spotify is refusing for now, keep showing the last good covers instead of an error.
+    if (r.status === "error" && feedCache.body) return text(feedCache.body);
+    return text(r.status + ";" + clean(r.reason) + ";".repeat(FIELDS - 2));
+  }
 
   const fields = new Array(FIELDS).fill("");
   fields[0] = "ok";
@@ -254,7 +292,10 @@ async function feed(env, origin) {
   } else {
     fields[16] = "0";
   }
-  return text(fields.join(";"));
+  const body = fields.join(";");
+  feedCache = { body, at: Date.now(), track };
+  await env.WIDGET.put("last_feed", JSON.stringify(feedCache));
+  return text(body);
 }
 
 // ---------------------------------------------------------------- air quality

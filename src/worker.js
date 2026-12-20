@@ -15,6 +15,7 @@
 // Feed layout (0-based, split on ";"):
 //   0 status: ok | login | error
 //   1 last title   2 last artist   3 last cover url   4 last track link
+//     (when status is error, field 1 holds the reason instead)
 //   5,6  tile 1 image, tile 1 link
 //   7,8  tile 2 ...   up to 13,14 for tile 5
 //   15 name of the playlist/album playing right now ("" if unknown)
@@ -46,7 +47,8 @@ export default {
       if (path === "/covers") return request.method === "POST" ? saveCover(request, url, env) : coversPage(url, env);
       return new Response("Not found", { status: 404 });
     } catch (err) {
-      if (path === "/feed") return text("error" + ";".repeat(FIELDS - 1));
+      console.error(err);
+      if (path === "/feed") return text("error;" + clean(err && err.message || err) + ";".repeat(FIELDS - 2));
       return page("Something went wrong", `<p>${esc(String(err && err.message || err))}</p>`, 500);
     }
   },
@@ -122,7 +124,7 @@ async function recentContexts(env) {
   const token = await accessToken(env);
   if (!token) return { status: "login" };
   const res = await api("/me/player/recently-played?limit=50", token);
-  if (!res.ok) return { status: "error" };
+  if (!res.ok) return { status: "error", reason: "recently-played " + res.status + " " + (await res.text()).slice(0, 200) };
   const items = (await res.json()).items || [];
 
   const seen = new Set();
@@ -230,7 +232,7 @@ const clean = (s) => String(s || "").replace(/[;\r\n]+/g, ",").trim();
 
 async function feed(env, origin) {
   const r = await recentContexts(env);
-  if (r.status !== "ok") return text(r.status + ";".repeat(FIELDS - 1));
+  if (r.status !== "ok") return text(r.status + ";" + clean(r.reason) + ";".repeat(FIELDS - 2));
 
   const fields = new Array(FIELDS).fill("");
   fields[0] = "ok";
@@ -282,7 +284,7 @@ async function air(url) {
 async function coversPage(url, env, note = "") {
   const r = await recentContexts(env);
   if (r.status === "login") return page("Not connected", `<p><a href="/login?k=${esc(env.ACCESS_KEY)}">Connect Spotify first</a>.</p>`);
-  if (r.status !== "ok") return page("Couldn't reach Spotify", "<p>Try again in a minute.</p>");
+  if (r.status !== "ok") return page("Couldn't reach Spotify", `<p>Try again in a minute.</p><p><small>${esc(r.reason || "")}</small></p>`);
 
   const rows = [];
   for (const ctx of r.contexts.slice(0, 15)) {
